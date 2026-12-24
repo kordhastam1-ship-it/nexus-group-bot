@@ -5,9 +5,10 @@ Nexus Group Bot - مدیریت و نگهبانی گروه روبیکا
 اجرای Render: python main.py
 متغیرهای محیطی:
   TOKEN یا BOT_TOKEN = توکن ربات
-  OWNER_ID = شناسه عددی/متنی مالک ربات (اختیاری، ولی برای مالک اصلی توصیه می‌شود)
+  OWNER_ID = اختیاری؛ مالک را می‌توان از داخل ربات با /setowner تعیین کرد.
 
 تمام فرمان‌های مدیریتی فقط برای مالک یا مدیران واقعی گروه اجرا می‌شوند.
+برای تعیین مالک: در پیوی ربات فرمان /setowner را بفرستید؛ فقط اولین بار ممکن است.
 """
 
 import asyncio
@@ -74,6 +75,28 @@ async def db_init():
                 PRIMARY KEY(chat_id, user_id)
             )
         """)
+        await db.commit()
+
+
+async def owner_get():
+    # مالک داخل دیتابیس ذخیره می‌شود تا نیازی به OWNER_ID در Render نباشد.
+    if OWNER_ID:
+        return OWNER_ID
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT value FROM settings WHERE chat_id='*' AND key='owner'"
+        )
+        row = await cur.fetchone()
+        return row[0] if row else ""
+
+
+async def owner_set(user_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """INSERT INTO settings(chat_id,key,value) VALUES('*','owner',?)
+               ON CONFLICT(chat_id,key) DO UPDATE SET value=excluded.value""",
+            (str(user_id),)
+        )
         await db.commit()
 
 
@@ -223,13 +246,14 @@ async def get_group_admins(chat_id):
 async def is_authorized(chat_id, user_id, group):
     if not user_id:
         return False
-    if OWNER_ID and user_id == OWNER_ID:
+    owner_id = await owner_get()
+    if owner_id and user_id == owner_id:
         return True
     if not group:
         # در پیوی فقط مالک اجازه فرمان‌های مدیریتی دارد.
         return bool(OWNER_ID and user_id == OWNER_ID)
     admins = await get_group_admins(chat_id)
-    return user_id in admins or bool(OWNER_ID and user_id == OWNER_ID)
+    return user_id in admins or bool(owner_id and user_id == owner_id)
 
 
 def normalize_command(text):
@@ -249,6 +273,7 @@ def normalize_command(text):
         "عکس": "photo", "گیف": "gif", "فحش": "bad",
         "تنظیمات": "settings", "مالک": "owner",
         "قفل": "lock", "بازکردن": "unlock",
+        "تنظیم_مالک": "setowner", "ثبت_مالک": "setowner",
     }
     cmd = aliases.get(cmd, cmd)
     return cmd, parts[1:]
@@ -256,6 +281,7 @@ def normalize_command(text):
 
 HELP_TEXT = """🌟 راهنمای نکسوس
 
+برای تعیین مالک اصلی، در پیوی ربات فقط یک‌بار بفرستید: /setowner
 فرمان‌ها فقط برای مالک و مدیران گروه اجرا می‌شوند:
 فعال
 غیرفعال
@@ -382,6 +408,20 @@ async def handle_command(chat_id, user_id, group, text, message):
     if not cmd:
         return False
 
+    # تعیین مالک فقط در گفت‌وگوی خصوصی و فقط یک‌بار انجام می‌شود.
+    # این فرمان را بلافاصله پس از راه‌اندازی، در PV خود ربات اجرا کنید.
+    if cmd == "setowner" and not group:
+        current_owner = await owner_get()
+        if current_owner:
+            if user_id == current_owner:
+                await send(chat_id, "شما از قبل مالک اصلی نکسوس هستید.")
+            else:
+                await send(chat_id, "مالک نکسوس قبلاً تعیین شده و امکان تصاحب آن وجود ندارد.")
+        else:
+            await owner_set(user_id)
+            await send(chat_id, "✅ مالک اصلی نکسوس با موفقیت تعیین شد. از این پس فقط شما و مدیران گروه می‌توانید دستورات مدیریتی را اجرا کنید.")
+        return True
+
     # پیام‌های دستوری در گروه: فقط مالک یا مدیر واقعی.
     authorized = await is_authorized(chat_id, user_id, group)
     if not authorized:
@@ -432,7 +472,7 @@ async def handle_command(chat_id, user_id, group, text, message):
         enabled = cmd == "lock"
         await send(chat_id, await set_feature(chat_id, feature, enabled))
     elif cmd in {"مالک", "owner"}:
-        await send(chat_id, f"شناسه مالک تنظیم‌شده: {OWNER_ID or 'در متغیر OWNER_ID تنظیم نشده'}")
+        await send(chat_id, f"شناسه مالک تنظیم‌شده: {await owner_get() or 'هنوز تعیین نشده'}")
     else:
         await send(chat_id, "این دستور شناخته نشد. برای راهنما بنویس: راهنما")
     return True
@@ -465,6 +505,33 @@ async def process_update(update):
         if text and re.fullmatch(r"(سلام\s*)?(نکسوس|ربات)(\s*جان)?[!.؟]*", text.strip(), re.I):
             if await setting_get(chat_id, "chat enabled"):
                 await send(chat_id, "جانم سرورم؟ 🤨", get_message_id(message))
+
+
+async def discard_old_updates():
+    """در شروع برنامه، آپدیت‌های مانده از اجرای قبلی را رد می‌کند."""
+    global OFFSET_ID
+    try:
+        # چند صفحه از صف قبلی را تخلیه می‌کنیم؛ هیچ‌کدام پردازش یا پاسخ داده نمی‌شوند.
+        for _ in range(30):
+            result = await api("getUpdates", {"limit": 100})
+            if result.get("status") != "OK":
+                log.warning("تخلیه پیام‌های قبلی ناموفق بود: %s", result)
+                return
+            data = response_data(result)
+            updates = data.get("updates", []) or []
+            next_offset = data.get("next_offset_id")
+            if next_offset is not None:
+                OFFSET_ID = next_offset
+            if not updates:
+                break
+            if next_offset is None:
+                # بدون offset معتبر، برای جلوگیری از پاسخ به پیام‌های قدیمی
+                # پردازش را آغاز نمی‌کنیم تا صف در اجرای بعدی هم دوباره مصرف نشود.
+                log.warning("پاسخ getUpdates فاقد next_offset_id است؛ صف قدیمی تخلیه نشد.")
+                break
+        log.info("پیام‌های قبلی نادیده گرفته شدند؛ از اینجا فقط پیام‌های جدید پردازش می‌شوند.")
+    except Exception:
+        log.exception("خطا هنگام رد کردن پیام‌های قبلی")
 
 
 async def poll():
@@ -505,6 +572,8 @@ async def main():
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         SESSION = session
         log.info("Nexus bot is starting...")
+        # پیام‌های مانده از قبل از راه‌اندازی نباید پاسخ داده شوند.
+        await discard_old_updates()
         # اعتبارسنجی اولیه توکن
         try:
             me = await api("getMe", {})
