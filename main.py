@@ -17,7 +17,7 @@ import aiohttp
 import aiosqlite
 
 # ---------------- تنظیمات ----------------
-TOKEN = "PUT_YOUR_BOT_TOKEN_HERE"
+TOKEN = "DDDIJD0LGDVLEGBEROWHKNTFBFMTXRYRAKCMGJQQTBKCRQIYKLDVVLKSSIMYGQCL"
 DB_PATH = "nexus_bot.db"
 MAX_WARNS = 3
 FLOOD_COUNT, FLOOD_SECONDS = 6, 6
