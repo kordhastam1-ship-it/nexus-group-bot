@@ -1,2 +1,2 @@
-aiohttp
-aiosqlite
+aiohttp>=3.9,<4
+aiosqlite>=0.19,<1
